@@ -1015,5 +1015,123 @@ def pickscore_bagel_lora():
     return config
 
 
+def hymotion_smoothness_8gpu():
+    """HY-Motion (MotionFlowMatching) GRPO with a placeholder smoothness reward.
+
+    Mirrors the spirit of ``general_ocr_wan2_1`` but adapted to the hy_motion
+    pipeline: t in [0,1], custom transformer signature, no VAE, no video.
+    All paths reflect the local checkout under /home/yuqi/motion_generation.
+    The pretrained_ckpt and stats_path mirror
+    ``scripts/train/config/sft_v3_v5_v6_260430.yaml``; CPFS / OSS prefixes
+    are mapped to /home as required by the personal workspace rule.
+    """
+    gpu_number = 8
+    config = compressibility()
+
+    # ----- HY-Motion specific paths (override pretrained.* completely) -----
+    config.hymotion_repo_root = "/home/yuqi/motion_generation/code/hy_motion"
+    config.hymotion_model_config = (
+        "/home/yuqi/motion_generation/code/hy_motion/config.yml"
+    )
+    # Mirrors model.pretrained_ckpt in sft_v3_v5_v6_260430.yaml
+    # (CPFS path; replace with the local mirror you actually have on disk).
+    config.pretrained.model = (
+        "/home/ss-oss1/data/user/yuqi/motion_generation/experiments/HY-Motion-SFT/sft_v3_v5_v6_0430/step_0003675.ckpt"
+    )
+    config.hymotion_stats_dir = "/home/yuqi/motion_generation/code/hy_motion/stats"
+
+    # Prompt list (one prompt per line); reuses TextPromptDataset format.
+    config.dataset = "/home/yuqi/flow_grpo/dataset/hy_motion"
+
+    # ----- Sampling -----
+    config.sample.num_steps = 16
+    config.sample.eval_num_steps = 50
+    config.sample.guidance_scale = 1.5            # matches test_cfg in config.yml
+    config.sample.eval_guidance_scale = 1.5
+    config.train.cfg = True
+    # Brownian-bridge std coefficient. With 0.0 the SDE reduces to ODE; bump to
+    # 0.5~1.0 once the on-policy sanity check (ratio ~ 1) is verified.
+    config.sample.noise_level = 0.5
+    config.sample.kl_reward = 0.0
+    config.sample.global_std = False
+    config.sample.same_latent = False
+
+    config.sample.train_batch_size = 4
+    config.sample.num_image_per_prompt = 8        # GRPO group size K
+    config.sample.num_batches_per_epoch = 2
+    config.sample.sample_time_per_prompt = 1
+    config.sample.test_batch_size = 2
+
+    # ----- Training -----
+    config.train.batch_size = config.sample.train_batch_size
+    config.train.gradient_accumulation_steps = (
+        config.sample.num_batches_per_epoch * config.sample.sample_time_per_prompt // 2
+        if (config.sample.num_batches_per_epoch * config.sample.sample_time_per_prompt) > 1
+        else 1
+    )
+    config.train.num_inner_epochs = 1
+    config.train.timestep_fraction = 0.99
+    config.train.beta = 0.004                      # KL loss weight
+    config.train.learning_rate = 1e-5
+    config.train.clip_range = 1e-3
+    config.train.adv_clip_max = 5
+    config.train.ema = True
+
+    # ----- Model precision / efficiency -----
+    config.mixed_precision = "bf16"                # SFT yaml uses bf16 amp
+    config.use_lora = True
+    config.gradient_checkpointing = True
+
+    # ----- HY-Motion model shapes (must match the loaded pipeline) -----
+    config.hymotion_motion_dim = 201               # network_module_args.input_dim
+    config.hymotion_train_frames = 360             # train_pipeline_args.train_frames
+    config.hymotion_motion_length = 360            # per-sample valid length
+    config.hymotion_max_text_len = 128
+
+    # ----- Reward / logging -----
+    # Composite physical-quality reward (smoothness + foot_skate + ground_pen).
+    # Swap to {"motion_smoothness": 1.0} for ablations.
+    config.reward_fn = {"motion_pose_score": 1.0}
+    config.prompt_fn = "general_ocr"               # reuse TextPromptDataset
+    config.per_prompt_stat_tracking = True
+
+    config.num_epochs = 100000
+    config.save_freq = 100
+    config.eval_freq = 10
+    config.run_name = "HY-Motion-RL"
+    config.save_dir = "/home/ss-oss1/data/user/yuqi/motion_generation/experiments"
+    config.resume_from = None
+    return config
+
+
+def hymotion_smoothness_4gpu():
+    """4-GPU variant of ``hymotion_smoothness_8gpu``.
+
+    Per-GPU sampling/training shapes are preserved; ``num_batches_per_epoch``
+    is doubled so the total number of trajectories used for the GRPO group
+    statistics stays the same as on 8 GPUs.
+    """
+    config = hymotion_smoothness_8gpu()
+    config.sample.num_batches_per_epoch = 4
+    config.train.gradient_accumulation_steps = (
+        config.sample.num_batches_per_epoch * config.sample.sample_time_per_prompt // 2
+        if (config.sample.num_batches_per_epoch * config.sample.sample_time_per_prompt) > 1
+        else 1
+    )
+    return config
+
+
+def hymotion_smoothness_1gpu():
+    """Single-GPU debug config (small batches; mainly for ratio==1 sanity)."""
+    config = hymotion_smoothness_8gpu()
+    config.sample.train_batch_size = 2
+    config.sample.num_image_per_prompt = 2
+    config.sample.num_batches_per_epoch = 1
+    config.sample.test_batch_size = 1
+    config.train.batch_size = config.sample.train_batch_size
+    config.train.gradient_accumulation_steps = 1
+    return config
+
+
 def get_config(name):
     return globals()[name]()
